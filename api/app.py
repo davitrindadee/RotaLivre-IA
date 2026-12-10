@@ -1,4 +1,4 @@
-
+ 
 from pathlib import Path
 import math
 import uuid
@@ -184,8 +184,70 @@ def carregar_modelos():
     return classificacao, agrupamento
 
 
+# Carrega os modelos durante a inicializacao da aplicacao.
 modelo_classificacao, pacote_agrupamento = carregar_modelos()
 modelo_kmeans = pacote_agrupamento["modelo"]
+
+
+# Verifica a disponibilidade dos componentes essenciais da API.
+def verificar_componentes():
+    verificacoes = {}
+
+    # Verifica o modelo Random Forest.
+    verificacoes["modelo_classificacao"] = (
+        "available"
+        if callable(getattr(modelo_classificacao, "predict", None))
+        else "unavailable"
+    )
+
+    # Verifica o modelo KMeans e seus parametros geograficos.
+    agrupamento_disponivel = False
+
+    try:
+        parametros_obrigatorios = [
+            "latitude_referencia",
+            "longitude_referencia",
+            "fator_longitude",
+            "fator_latitude"
+        ]
+
+        pacote_valido = (
+            isinstance(pacote_agrupamento, dict)
+            and all(
+                campo in pacote_agrupamento
+                for campo in parametros_obrigatorios
+            )
+        )
+
+        modelo_valido = (
+            callable(getattr(modelo_kmeans, "predict", None))
+            and hasattr(modelo_kmeans, "cluster_centers_")
+        )
+
+        if pacote_valido and modelo_valido:
+            fatores_validos = all(
+                math.isfinite(float(pacote_agrupamento[campo]))
+                and float(pacote_agrupamento[campo]) != 0
+                for campo in ["fator_longitude", "fator_latitude"]
+            )
+
+            agrupamento_disponivel = fatores_validos
+
+    except (TypeError, ValueError, AttributeError):
+        agrupamento_disponivel = False
+
+    verificacoes["modelo_agrupamento"] = (
+        "available" if agrupamento_disponivel else "unavailable"
+    )
+
+    # Verifica se a funcao principal do chatbot esta disponivel.
+    verificacoes["chatbot"] = (
+        "available"
+        if callable(processar_mensagem)
+        else "unavailable"
+    )
+
+    return verificacoes
 
 
 # Permite o acesso a API por aplicacoes externas.
@@ -659,6 +721,7 @@ def continuar_conversa(sessao_id, mensagem):
     }
 
 
+# Endpoint inicial da API.
 @app.route("/", methods=["GET"])
 def inicio():
     return jsonify({
@@ -668,17 +731,65 @@ def inicio():
     })
 
 
+# Verifica se o processo da API esta em execucao.
+@app.route("/health/live", methods=["GET"])
+def verificar_liveness():
+    return jsonify({
+        "status": "alive",
+        "servico": "RotaLivre API"
+    }), 200
+
+
+# Verifica se os componentes essenciais estao disponiveis.
+@app.route("/health/ready", methods=["GET"])
+def verificar_readiness():
+    verificacoes = verificar_componentes()
+
+    componentes_disponiveis = all(
+        status == "available"
+        for status in verificacoes.values()
+    )
+
+    status_http = 200 if componentes_disponiveis else 503
+
+    return jsonify({
+        "status": (
+            "healthy"
+            if componentes_disponiveis
+            else "unhealthy"
+        ),
+        "servico": "RotaLivre API",
+        "componentes": verificacoes
+    }), status_http
+
+
+# Mantem compatibilidade com o endpoint antigo.
 @app.route("/health", methods=["GET"])
 def verificar_status():
+    verificacoes = verificar_componentes()
+
     return jsonify({
         "status": "online",
-        "modelo_classificacao": "carregado",
-        "modelo_agrupamento": "carregado",
-        "chatbot": "carregado",
+        "modelo_classificacao": (
+            "carregado"
+            if verificacoes["modelo_classificacao"] == "available"
+            else "indisponivel"
+        ),
+        "modelo_agrupamento": (
+            "carregado"
+            if verificacoes["modelo_agrupamento"] == "available"
+            else "indisponivel"
+        ),
+        "chatbot": (
+            "carregado"
+            if verificacoes["chatbot"] == "available"
+            else "indisponivel"
+        ),
         "conversa_interativa": "disponivel"
     })
 
 
+# Lista os modelos e funcionalidades disponibilizados pela API.
 @app.route("/api/modelos", methods=["GET"])
 def listar_modelos():
     return jsonify({
@@ -705,6 +816,7 @@ def listar_modelos():
     })
 
 
+# Endpoint de classificacao de acessibilidade.
 @app.route("/api/classificar", methods=["POST"])
 def classificar_local():
     dados = request.get_json(silent=True)
@@ -729,6 +841,7 @@ def classificar_local():
     })
 
 
+# Endpoint de agrupamento geografico.
 @app.route("/api/agrupar", methods=["POST"])
 def agrupar_local():
     dados = request.get_json(silent=True)

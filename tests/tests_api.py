@@ -1,7 +1,12 @@
 
+import time
 import unittest
 
-from api.app import app, sessoes_chatbot
+from api.app import (
+    app,
+    sessoes_chatbot,
+    TEMPO_EXPIRACAO_SESSAO
+)
 
 
 class TestRotaLivreAPI(unittest.TestCase):
@@ -9,8 +14,6 @@ class TestRotaLivreAPI(unittest.TestCase):
     def setUp(self):
         app.config["TESTING"] = True
         self.client = app.test_client()
-
-        # Evita que uma conversa de outro teste interfira neste.
         sessoes_chatbot.clear()
 
     def dados_classificacao(self):
@@ -25,6 +28,14 @@ class TestRotaLivreAPI(unittest.TestCase):
             "quantidade_relatos": 10,
             "usuarios_distintos": 5
         }
+
+    def enviar_mensagem(self, mensagem, sessao_id=None):
+        dados = {"mensagem": mensagem}
+
+        if sessao_id is not None:
+            dados["sessao_id"] = sessao_id
+
+        return self.client.post("/api/chatbot", json=dados)
 
     # TESTES GERAIS
 
@@ -126,27 +137,18 @@ class TestRotaLivreAPI(unittest.TestCase):
     # TESTES DO CHATBOT
 
     def test_chatbot_com_saudacao(self):
-        response = self.client.post(
-            "/api/chatbot",
-            json={"mensagem": "Olá"}
-        )
+        response = self.enviar_mensagem("Olá")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["intencao"], "saudacao")
 
     def test_chatbot_com_mensagem_vazia(self):
-        response = self.client.post(
-            "/api/chatbot",
-            json={"mensagem": ""}
-        )
+        response = self.enviar_mensagem("")
 
         self.assertEqual(response.status_code, 400)
 
     def test_chatbot_inicia_classificacao(self):
-        response = self.client.post(
-            "/api/chatbot",
-            json={"mensagem": "Quero classificar local"}
-        )
+        response = self.enviar_mensagem("Quero classificar local")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
@@ -156,34 +158,22 @@ class TestRotaLivreAPI(unittest.TestCase):
         self.assertIn("sessao_id", response.json)
 
     def test_chatbot_cancela_classificacao(self):
-        inicio = self.client.post(
-            "/api/chatbot",
-            json={"mensagem": "Quero classificar local"}
-        )
-
+        inicio = self.enviar_mensagem("Quero classificar local")
         sessao_id = inicio.json["sessao_id"]
 
-        response = self.client.post(
-            "/api/chatbot",
-            json={
-                "mensagem": "cancelar",
-                "sessao_id": sessao_id
-            }
-        )
+        response = self.enviar_mensagem("cancelar", sessao_id)
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json["intencao"],
             "classificacao_cancelada"
         )
+        self.assertNotIn(sessao_id, sessoes_chatbot)
 
     def test_chatbot_rejeita_sessao_inexistente(self):
-        response = self.client.post(
-            "/api/chatbot",
-            json={
-                "mensagem": "CALCADA",
-                "sessao_id": "sessao-inexistente"
-            }
+        response = self.enviar_mensagem(
+            "CALCADA",
+            "sessao-inexistente"
         )
 
         self.assertEqual(response.status_code, 404)
@@ -203,6 +193,166 @@ class TestRotaLivreAPI(unittest.TestCase):
             "analise_classificacao",
             response.json
         )
+
+    # NOVOS TESTES: FLUXO COMPLETO DE CLASSIFICACAO
+
+    def test_chatbot_conclui_classificacao_completa(self):
+        inicio = self.enviar_mensagem("Quero classificar local")
+        sessao_id = inicio.json["sessao_id"]
+
+        respostas = [
+            "CALCADA",
+            "1.5",
+            "5",
+            "sim",
+            "sim",
+            "sim",
+            "sim",
+            "10",
+            "5"
+        ]
+
+        for resposta in respostas:
+            resultado = self.enviar_mensagem(resposta, sessao_id)
+
+            self.assertEqual(resultado.status_code, 200)
+
+        self.assertTrue(resultado.json["sucesso"])
+        self.assertEqual(
+            resultado.json["intencao"],
+            "classificacao_concluida"
+        )
+        self.assertIn(
+            "analise_classificacao",
+            resultado.json
+        )
+        self.assertNotIn(sessao_id, sessoes_chatbot)
+
+    def test_chatbot_permite_corrigir_resposta_invalida(self):
+        inicio = self.enviar_mensagem("Quero classificar local")
+        sessao_id = inicio.json["sessao_id"]
+
+        self.enviar_mensagem("CALCADA", sessao_id)
+
+        resposta_invalida = self.enviar_mensagem(
+            "texto invalido",
+            sessao_id
+        )
+
+        self.assertEqual(resposta_invalida.status_code, 200)
+        self.assertFalse(resposta_invalida.json["sucesso"])
+        self.assertEqual(
+            resposta_invalida.json["campo_solicitado"],
+            "largura_calcada_m"
+        )
+
+        resposta_valida = self.enviar_mensagem("1.5", sessao_id)
+
+        self.assertEqual(resposta_valida.status_code, 200)
+        self.assertEqual(
+            resposta_valida.json["campo_solicitado"],
+            "inclinacao_graus"
+        )
+
+    # NOVOS TESTES: FLUXO COMPLETO DE AGRUPAMENTO
+
+    def test_chatbot_conclui_agrupamento_completo(self):
+        inicio = self.enviar_mensagem("Quero agrupar locais")
+        sessao_id = inicio.json["sessao_id"]
+
+        self.assertEqual(
+            inicio.json["campo_solicitado"],
+            "latitude"
+        )
+
+        latitude = self.enviar_mensagem("-23.5505", sessao_id)
+
+        self.assertEqual(latitude.status_code, 200)
+        self.assertEqual(
+            latitude.json["intencao"],
+            "coletando_agrupamento"
+        )
+        self.assertEqual(
+            latitude.json["campo_solicitado"],
+            "longitude"
+        )
+
+        resultado = self.enviar_mensagem("-46.6333", sessao_id)
+
+        self.assertEqual(resultado.status_code, 200)
+        self.assertTrue(resultado.json["sucesso"])
+        self.assertEqual(
+            resultado.json["intencao"],
+            "agrupamento_concluido"
+        )
+        self.assertIn("analise_geografica", resultado.json)
+        self.assertNotIn(sessao_id, sessoes_chatbot)
+
+    def test_chatbot_corrige_coordenada_invalida(self):
+        inicio = self.enviar_mensagem("Quero agrupar locais")
+        sessao_id = inicio.json["sessao_id"]
+
+        resposta_invalida = self.enviar_mensagem("100", sessao_id)
+
+        self.assertEqual(resposta_invalida.status_code, 200)
+        self.assertFalse(resposta_invalida.json["sucesso"])
+        self.assertEqual(
+            resposta_invalida.json["campo_solicitado"],
+            "latitude"
+        )
+
+        resposta_valida = self.enviar_mensagem("-23.5505", sessao_id)
+
+        self.assertEqual(resposta_valida.status_code, 200)
+        self.assertEqual(
+            resposta_valida.json["campo_solicitado"],
+            "longitude"
+        )
+
+    def test_chatbot_cancela_agrupamento(self):
+        inicio = self.enviar_mensagem("Quero agrupar locais")
+        sessao_id = inicio.json["sessao_id"]
+
+        response = self.enviar_mensagem("cancelar", sessao_id)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json["intencao"],
+            "agrupamento_cancelado"
+        )
+        self.assertNotIn(sessao_id, sessoes_chatbot)
+
+    def test_chatbot_agrupamento_direto(self):
+        response = self.client.post(
+            "/api/chatbot",
+            json={
+                "mensagem": "Analisar coordenadas",
+                "coordenadas": {
+                    "latitude": -23.5505,
+                    "longitude": -46.6333
+                }
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json["sucesso"])
+        self.assertIn("analise_geografica", response.json)
+
+    # NOVO TESTE: EXPIRACAO DE SESSAO
+
+    def test_chatbot_rejeita_sessao_expirada(self):
+        inicio = self.enviar_mensagem("Quero classificar local")
+        sessao_id = inicio.json["sessao_id"]
+
+        sessoes_chatbot[sessao_id]["ultima_atividade"] = (
+            time.monotonic() - TEMPO_EXPIRACAO_SESSAO - 1
+        )
+
+        response = self.enviar_mensagem("CALCADA", sessao_id)
+
+        self.assertEqual(response.status_code, 410)
+        self.assertIn("erro", response.json)
+        self.assertNotIn(sessao_id, sessoes_chatbot)
 
 
 if __name__ == "__main__":
