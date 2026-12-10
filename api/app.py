@@ -9,6 +9,18 @@ import joblib
 import pandas as pd
 from flask import Flask, jsonify, request
 
+try:
+    from .session_store import (
+        criar_session_store,
+        TEMPO_EXPIRACAO_SESSAO
+    )
+except ImportError:
+    from session_store import (
+        criar_session_store,
+        TEMPO_EXPIRACAO_SESSAO
+    )
+
+
 # Importa o chatbot, tanto na execucao direta quanto por modulo.
 try:
     from .chatbot import processar_mensagem
@@ -60,29 +72,24 @@ TIPOS_LOCAIS_VALIDOS = {
     "OBSTACULO"
 }
 
-# Armazena temporariamente as conversas dos usuarios.
-# Cada sessao possui sua propria intencao, etapa e dados.
-sessoes_chatbot = {}
-
-# Tempo maximo de inatividade de uma sessao: 30 minutos.
-TEMPO_EXPIRACAO_SESSAO = 30 * 60
+# Armazenamento de sessoes do chatbot.
+# Localmente utiliza memoria; no Render utiliza Redis quando configurado.
+session_store = criar_session_store()
 
 
-# Remove sessoes que ultrapassaram o tempo de inatividade.
+def resposta_armazenamento_indisponivel():
+    return jsonify({
+        "sucesso": False,
+        "erro": (
+            "O armazenamento de conversas esta temporariamente "
+            "indisponivel. Tente novamente em alguns instantes."
+        )
+    }), 503
+
+
+# Remove sessoes expiradas conforme o armazenamento utilizado.
 def limpar_sessoes_expiradas():
-    agora = time.monotonic()
-
-    sessoes_expiradas = [
-        sessao_id
-        for sessao_id, sessao in sessoes_chatbot.items()
-        if agora - sessao.get("ultima_atividade", agora)
-        >= TEMPO_EXPIRACAO_SESSAO
-    ]
-
-    for sessao_id in sessoes_expiradas:
-        del sessoes_chatbot[sessao_id]
-
-    return sessoes_expiradas
+    return session_store.cleanup_expired()
 
 
 # Perguntas utilizadas na classificacao com Random Forest.
@@ -241,6 +248,16 @@ def verificar_componentes():
     )
 
     # Verifica se a funcao principal do chatbot esta disponivel.
+    # Verifica o armazenamento das sessoes do chatbot.
+    try:
+        armazenamento_disponivel = session_store.is_available()
+    except Exception:
+        armazenamento_disponivel = False
+
+    verificacoes["armazenamento_sessoes"] = (
+        "available" if armazenamento_disponivel else "unavailable"
+    )
+
     verificacoes["chatbot"] = (
         "available"
         if callable(processar_mensagem)
@@ -493,13 +510,13 @@ def interpretar_resposta(campo, mensagem):
 def iniciar_classificacao():
     sessao_id = str(uuid.uuid4())
 
-    sessoes_chatbot[sessao_id] = {
+    sessao = {
         "intencao": "solicitar_classificacao",
         "etapa": 0,
-        "dados": {},
-        "ultima_atividade": time.monotonic()
+        "dados": {}
     }
 
+    session_store.save(sessao_id, sessao)
     return sessao_id
 
 
@@ -507,28 +524,33 @@ def iniciar_classificacao():
 def iniciar_agrupamento():
     sessao_id = str(uuid.uuid4())
 
-    sessoes_chatbot[sessao_id] = {
+    sessao = {
         "intencao": "solicitar_agrupamento",
         "etapa": 0,
-        "dados": {},
-        "ultima_atividade": time.monotonic()
+        "dados": {}
     }
 
+    session_store.save(sessao_id, sessao)
     return sessao_id
 
 
 # Processa as respostas da conversa de classificacao.
 def continuar_classificacao(sessao_id, mensagem):
-    sessao = sessoes_chatbot[sessao_id]
-    etapa = sessao["etapa"]
+    sessao = session_store.get(sessao_id)
 
+    if sessao is None:
+        return {
+            "sucesso": False,
+            "erro": "Sessao nao encontrada. Inicie uma nova conversa."
+        }
+
+    etapa = sessao["etapa"]
     campo_atual = PERGUNTAS_CLASSIFICACAO[etapa]["campo"]
 
-    # Permite cancelar a coleta de informacoes.
     if mensagem.strip().lower() in [
         "cancelar", "cancelar analise", "sair"
     ]:
-        del sessoes_chatbot[sessao_id]
+        session_store.delete(sessao_id)
 
         return {
             "sucesso": True,
@@ -553,12 +575,11 @@ def continuar_classificacao(sessao_id, mensagem):
             )
         }
 
-    # Guarda a resposta na sessao atual.
     sessao["dados"][campo_atual] = valor
     sessao["etapa"] += 1
 
-    # Verifica se ainda existem perguntas.
     if sessao["etapa"] < len(PERGUNTAS_CLASSIFICACAO):
+        session_store.save(sessao_id, sessao)
         proxima = PERGUNTAS_CLASSIFICACAO[sessao["etapa"]]
 
         return {
@@ -571,11 +592,10 @@ def continuar_classificacao(sessao_id, mensagem):
             "resposta": proxima["pergunta"]
         }
 
-    # Quando todas as respostas chegam, executa o Random Forest.
     entrada, erro = validar_dados_classificacao(sessao["dados"])
 
     if erro:
-        del sessoes_chatbot[sessao_id]
+        session_store.delete(sessao_id)
 
         return {
             "sucesso": False,
@@ -584,8 +604,7 @@ def continuar_classificacao(sessao_id, mensagem):
         }
 
     previsao = executar_classificacao(entrada)
-
-    del sessoes_chatbot[sessao_id]
+    session_store.delete(sessao_id)
 
     return {
         "sucesso": True,
@@ -609,16 +628,21 @@ def continuar_classificacao(sessao_id, mensagem):
 
 # Processa as respostas da conversa de agrupamento geografico.
 def continuar_agrupamento(sessao_id, mensagem):
-    sessao = sessoes_chatbot[sessao_id]
-    etapa = sessao["etapa"]
+    sessao = session_store.get(sessao_id)
 
+    if sessao is None:
+        return {
+            "sucesso": False,
+            "erro": "Sessao nao encontrada. Inicie uma nova conversa."
+        }
+
+    etapa = sessao["etapa"]
     campo_atual = PERGUNTAS_AGRUPAMENTO[etapa]["campo"]
 
-    # Permite cancelar a coleta de coordenadas.
     if mensagem.strip().lower() in [
         "cancelar", "cancelar analise", "sair"
     ]:
-        del sessoes_chatbot[sessao_id]
+        session_store.delete(sessao_id)
 
         return {
             "sucesso": True,
@@ -643,12 +667,11 @@ def continuar_agrupamento(sessao_id, mensagem):
             )
         }
 
-    # Guarda a coordenada informada pelo usuario.
     sessao["dados"][campo_atual] = valor
     sessao["etapa"] += 1
 
-    # Solicita a proxima coordenada, se ainda estiver faltando.
     if sessao["etapa"] < len(PERGUNTAS_AGRUPAMENTO):
+        session_store.save(sessao_id, sessao)
         proxima = PERGUNTAS_AGRUPAMENTO[sessao["etapa"]]
 
         return {
@@ -661,13 +684,12 @@ def continuar_agrupamento(sessao_id, mensagem):
             "resposta": proxima["pergunta"]
         }
 
-    # Valida as duas coordenadas antes de executar o KMeans.
     latitude, longitude, erro = validar_coordenadas(
         sessao["dados"]
     )
 
     if erro:
-        del sessoes_chatbot[sessao_id]
+        session_store.delete(sessao_id)
 
         return {
             "sucesso": False,
@@ -675,10 +697,8 @@ def continuar_agrupamento(sessao_id, mensagem):
             "resposta": erro
         }
 
-    # Executa o modelo KMeans com as coordenadas coletadas.
     resultado = executar_agrupamento(latitude, longitude)
-
-    del sessoes_chatbot[sessao_id]
+    session_store.delete(sessao_id)
 
     return {
         "sucesso": True,
@@ -707,7 +727,13 @@ def continuar_agrupamento(sessao_id, mensagem):
 
 # Direciona cada resposta para o fluxo correspondente.
 def continuar_conversa(sessao_id, mensagem):
-    sessao = sessoes_chatbot[sessao_id]
+    sessao = session_store.get(sessao_id)
+
+    if sessao is None:
+        return {
+            "sucesso": False,
+            "erro": "Sessao nao encontrada. Inicie uma nova conversa."
+        }
 
     if sessao["intencao"] == "solicitar_classificacao":
         return continuar_classificacao(sessao_id, mensagem)
@@ -715,10 +741,14 @@ def continuar_conversa(sessao_id, mensagem):
     if sessao["intencao"] == "solicitar_agrupamento":
         return continuar_agrupamento(sessao_id, mensagem)
 
+    session_store.delete(sessao_id)
+
     return {
         "sucesso": False,
         "erro": "Tipo de conversa nao identificado."
     }
+
+
 
 
 # Endpoint inicial da API.
@@ -885,41 +915,54 @@ def chatbot():
 
     mensagem = mensagem.strip()
 
-    # Remove sessoes que ultrapassaram 30 minutos de inatividade.
-    sessoes_expiradas = limpar_sessoes_expiradas()
+    # Verifica e remove sessoes expiradas.
+    try:
+        if isinstance(sessao_id, str):
+            limpar_sessoes_expiradas()
 
-    # Continua uma conversa que ja possui uma sessao ativa.
-    if sessao_id is not None:
-        if not isinstance(sessao_id, str):
-            return jsonify({
-                "sucesso": False,
-                "erro": "Identificador de sessao invalido."
-            }), 400
+        if sessao_id is not None:
+            if not isinstance(sessao_id, str):
+                return jsonify({
+                    "sucesso": False,
+                    "erro": "Identificador de sessao invalido."
+                }), 400
 
-        if sessao_id in sessoes_expiradas:
-            return jsonify({
-                "sucesso": False,
-                "erro": (
-                    "Sua sessao expirou por inatividade. "
-                    "Inicie uma nova conversa."
-                )
-            }), 410
+            sessao = session_store.get(sessao_id)
 
-        if sessao_id not in sessoes_chatbot:
-            return jsonify({
-                "sucesso": False,
-                "erro": "Sessao nao encontrada. Inicie uma nova conversa."
-            }), 404
+            if sessao is None:
+                if session_store.was_expired(sessao_id):
+                    return jsonify({
+                        "sucesso": False,
+                        "erro": (
+                            "Sua sessao expirou por inatividade. "
+                            "Inicie uma nova conversa."
+                        )
+                    }), 410
 
-        # Atualiza o horario da ultima atividade.
-        sessoes_chatbot[sessao_id]["ultima_atividade"] = time.monotonic()
+                return jsonify({
+                    "sucesso": False,
+                    "erro": (
+                        "Sessao nao encontrada. "
+                        "Inicie uma nova conversa."
+                    )
+                }), 404
 
-        resultado_conversa = continuar_conversa(
-            sessao_id,
-            mensagem
+            # Renova o prazo de expiracao.
+            session_store.save(sessao_id, sessao)
+
+            resultado_conversa = continuar_conversa(
+                sessao_id,
+                mensagem
+            )
+
+            return jsonify(resultado_conversa)
+
+    except Exception:
+        app.logger.exception(
+            "Falha ao acessar o armazenamento de sessoes."
         )
+        return resposta_armazenamento_indisponivel()
 
-        return jsonify(resultado_conversa)
 
     # Permite enviar os dados completos para classificacao diretamente.
     if "dados_local" in dados:
@@ -990,7 +1033,13 @@ def chatbot():
 
     # Inicia a coleta de dados para classificacao.
     if resultado["intencao"] == "solicitar_classificacao":
-        novo_id = iniciar_classificacao()
+        try:
+            novo_id = iniciar_classificacao()
+        except Exception:
+            app.logger.exception(
+                "Falha ao iniciar sessao de classificacao."
+            )
+            return resposta_armazenamento_indisponivel()
 
         resposta["sessao_id"] = novo_id
         resposta["etapa_atual"] = 1
@@ -1000,7 +1049,13 @@ def chatbot():
 
     # Inicia a coleta de coordenadas para agrupamento geografico.
     elif resultado["intencao"] == "solicitar_agrupamento":
-        novo_id = iniciar_agrupamento()
+        try:
+            novo_id = iniciar_agrupamento()
+        except Exception:
+            app.logger.exception(
+                "Falha ao iniciar sessao de agrupamento."
+            )
+            return resposta_armazenamento_indisponivel()
 
         resposta["sessao_id"] = novo_id
         resposta["etapa_atual"] = 1

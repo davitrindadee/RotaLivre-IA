@@ -1,20 +1,42 @@
 
-import time
 import unittest
 
-from api.app import (
-    app,
-    sessoes_chatbot,
-    TEMPO_EXPIRACAO_SESSAO
-)
+import api.app as app_module
+from api.session_store import MemorySessionStore
 
+app = app_module.app
+
+
+
+
+class ArmazenamentoIndisponivel:
+    """Simula falhas de comunicacao com o Redis."""
+
+    def is_available(self):
+        return False
+
+    def cleanup_expired(self):
+        return []
+
+    def save(self, sessao_id, sessao):
+        raise RuntimeError("Redis indisponivel.")
+
+    def get(self, sessao_id):
+        raise RuntimeError("Redis indisponivel.")
+
+    def was_expired(self, sessao_id):
+        raise RuntimeError("Redis indisponivel.")
+
+    def delete(self, sessao_id):
+        raise RuntimeError("Redis indisponivel.")
 
 class TestRotaLivreAPI(unittest.TestCase):
 
     def setUp(self):
         app.config["TESTING"] = True
         self.client = app.test_client()
-        sessoes_chatbot.clear()
+        self.store = MemorySessionStore()
+        app_module.session_store = self.store
 
     def dados_classificacao(self):
         return {
@@ -168,7 +190,7 @@ class TestRotaLivreAPI(unittest.TestCase):
             response.json["intencao"],
             "classificacao_cancelada"
         )
-        self.assertNotIn(sessao_id, sessoes_chatbot)
+        self.assertIsNone(self.store.get(sessao_id))
 
     def test_chatbot_rejeita_sessao_inexistente(self):
         response = self.enviar_mensagem(
@@ -226,7 +248,7 @@ class TestRotaLivreAPI(unittest.TestCase):
             "analise_classificacao",
             resultado.json
         )
-        self.assertNotIn(sessao_id, sessoes_chatbot)
+        self.assertIsNone(self.store.get(sessao_id))
 
     def test_chatbot_permite_corrigir_resposta_invalida(self):
         inicio = self.enviar_mensagem("Quero classificar local")
@@ -286,7 +308,7 @@ class TestRotaLivreAPI(unittest.TestCase):
             "agrupamento_concluido"
         )
         self.assertIn("analise_geografica", resultado.json)
-        self.assertNotIn(sessao_id, sessoes_chatbot)
+        self.assertIsNone(self.store.get(sessao_id))
 
     def test_chatbot_corrige_coordenada_invalida(self):
         inicio = self.enviar_mensagem("Quero agrupar locais")
@@ -320,7 +342,7 @@ class TestRotaLivreAPI(unittest.TestCase):
             response.json["intencao"],
             "agrupamento_cancelado"
         )
-        self.assertNotIn(sessao_id, sessoes_chatbot)
+        self.assertIsNone(self.store.get(sessao_id))
 
     def test_chatbot_agrupamento_direto(self):
         response = self.client.post(
@@ -344,16 +366,87 @@ class TestRotaLivreAPI(unittest.TestCase):
         inicio = self.enviar_mensagem("Quero classificar local")
         sessao_id = inicio.json["sessao_id"]
 
-        sessoes_chatbot[sessao_id]["ultima_atividade"] = (
-            time.monotonic() - TEMPO_EXPIRACAO_SESSAO - 1
-        )
+        self.store.expire_now(sessao_id)
 
         response = self.enviar_mensagem("CALCADA", sessao_id)
 
         self.assertEqual(response.status_code, 410)
         self.assertIn("erro", response.json)
-        self.assertNotIn(sessao_id, sessoes_chatbot)
+        self.assertIsNone(self.store.get(sessao_id))
 
 
-if __name__ == "__main__":
-    unittest.main()
+    # TESTES DE INDISPONIBILIDADE DO ARMAZENAMENTO
+
+    def test_redis_indisponivel_ao_iniciar_classificacao(self):
+        app_module.session_store = ArmazenamentoIndisponivel()
+
+        response = self.enviar_mensagem(
+            "Quero classificar local"
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("erro", response.json)
+
+    def test_redis_indisponivel_ao_iniciar_agrupamento(self):
+        app_module.session_store = ArmazenamentoIndisponivel()
+
+        response = self.enviar_mensagem(
+            "Quero agrupar locais"
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("erro", response.json)
+
+    def test_redis_indisponivel_ao_continuar_sessao(self):
+        inicio = self.enviar_mensagem(
+            "Quero classificar local"
+        )
+        sessao_id = inicio.json["sessao_id"]
+
+        app_module.session_store = ArmazenamentoIndisponivel()
+
+        response = self.enviar_mensagem(
+            "CALCADA",
+            sessao_id
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("erro", response.json)
+
+    def test_chatbot_saudacao_sem_redis(self):
+        app_module.session_store = ArmazenamentoIndisponivel()
+
+        response = self.enviar_mensagem("Ol\u00e1")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["intencao"], "saudacao")
+
+    def test_classificacao_direta_sem_redis(self):
+        app_module.session_store = ArmazenamentoIndisponivel()
+
+        response = self.client.post(
+            "/api/chatbot",
+            json={
+                "mensagem": "Analisar local",
+                "dados_local": self.dados_classificacao()
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json["sucesso"])
+        self.assertIn(
+            "analise_classificacao",
+            response.json
+        )
+
+    def test_health_ready_com_redis_indisponivel(self):
+        app_module.session_store = ArmazenamentoIndisponivel()
+
+        response = self.client.get("/health/ready")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json["status"], "unhealthy")
+        self.assertEqual(
+            response.json["componentes"]["armazenamento_sessoes"],
+            "unavailable"
+        )
